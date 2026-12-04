@@ -19,8 +19,17 @@ test("shows historical-only mode and never invents a forecast", async ({
 test("market search and reset operate on the loaded snapshot", async ({
   page,
 }) => {
+  const snapshotResponse = page.waitForResponse((response) =>
+    response.url().endsWith("/api/overview"),
+  );
   await page.goto("/");
+  const snapshot = await (await snapshotResponse).json();
   const rows = page.locator("#market-universe tbody tr");
+  if (!snapshot.markets?.length) {
+    await expect(page.getByText("Local dataset is not loaded")).toBeVisible();
+    await expect(page.getByText(/0 markets/)).toBeVisible();
+    return;
+  }
   await expect(rows.first()).toBeVisible();
   const count = await rows.count();
   const search = page.getByRole("textbox", { name: "Search markets" });
@@ -124,15 +133,23 @@ test("data observatory renders the local source manifest and empty state", async
 test("liquidations explorer filters source fills and exports filtered CSV", async ({
   page,
 }) => {
+  const snapshotResponse = page.waitForResponse((response) =>
+    response.url().includes("/api/liquidations"),
+  );
   await page.goto("/liquidations");
+  const snapshot = await (await snapshotResponse).json();
   await expect(
     page.getByRole("heading", { name: "Liquidations explorer" }),
   ).toBeVisible();
   const rows = page.locator(".event-table tbody tr");
-  if ((await rows.count()) === 0) {
-    await expect(
-      page.getByText(/No source liquidation fills match/),
-    ).toBeVisible();
+  if (!snapshot.events?.length) {
+    const emptyState = page.locator(".market-empty");
+    await expect(emptyState).toBeVisible();
+    if (snapshot.error) await expect(emptyState).toContainText(snapshot.error);
+    else
+      await expect(emptyState).toContainText(
+        "No source liquidation fills match these filters.",
+      );
     await expect(
       page.getByRole("button", { name: "Export filtered CSV" }),
     ).toBeDisabled();
