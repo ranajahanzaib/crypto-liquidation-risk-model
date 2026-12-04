@@ -1,0 +1,9 @@
+# Limitations
+
+- This repository contains a working research and observation application. It does not yet include all planned research capabilities.
+- The Rust ingestion CLI now discovers public partitions and performs bounded concurrent, retrying downloads with partial-file resume, local SHA-256 manifests, and quarantine when a cached file disagrees with the previous manifest. It does not yet perform Parquet schema normalization, duplicate scans, free-space estimation, or a full progress bar.
+- Source partition granularity means selecting a few markets does not reduce raw file download size. The research pipeline filters BTC/ETH/SOL/HYPE for its default feature set.
+- Top-of-book spread, imbalance, microprice offset, observed depth, and snapshot age are point-in-time features. Depth remains in source size units. Perpetual fills are opt-in and are not used for trade-flow features; the fill schema and unique-trade filter still need independent validation.
+- Persisted normalized partitioning, cross-market and trade-flow features, liquidation cluster labels, expected-notional regression, LightGBM/CatBoost/PyTorch, walk-forward evaluation, MLflow, SHAP, ONNX/Rust production inference, historical replay, scenarios, event-level backtesting, Docker Compose, and most analytical pages remain unfinished. Working pages include the command center, market explorer and latest-snapshot market detail, observed-value heatmap, liquidation fill explorer, data observatory, local model reports, and research methodology. Market detail is not a full historical analytics view; the heatmap is not predictive.
+- No hosted deployment, benchmark results, or prospective model performance are claimed.
+- The browser terminal summarizes the local last-24-hour source window; it is not a live feed. It explicitly states when local data is absent.

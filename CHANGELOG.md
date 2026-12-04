@@ -1,7 +1,12 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+Notable project changes are recorded here.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## Unreleased
 
-## [Unreleased]
+### Added
+
+- Local historical market and liquidation-fill explorers, data observatory, model reports, and research methodology pages.
+- Rust source partition planning and resumable ingestion, Python leakage-aware feature and baseline workflows, and Axum historical-data APIs.
+- Documentation for data sources, schemas, features, labels, evaluation, and scientific limitations.
+- Rust, Python, TypeScript, and Playwright verification in GitHub Actions.

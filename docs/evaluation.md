@@ -1,0 +1,7 @@
+# Evaluation
+
+`uv run liquidation evaluate --target occurrence --horizon 15` reads a saved holdout report produced by training. Reports include ROC AUC and average precision when defined, Brier/log loss, fixed-threshold classification scores, top-5%-alert-budget precision/recall, ten-bin calibration error, a training-prevalence reference score, class prevalence, time cutoff, and row counts. Undefined single-class metrics serialize as JSON `null`.
+
+The 17 Nov 2026 sample's 15-minute occurrence holdout contained 1,140 rows, began at 19:00 UTC, and had a 24.6% positive rate. After adding point-in-time orderbook features and train-only scaling, the occurrence baseline measured ROC AUC 0.614, average precision 0.353 (1.44× prevalence), Brier 0.1772, log loss 0.5674, and Brier skill 4.7% versus constant fitted training prevalence. At probability 0.5, precision was 0.833 and recall 0.054. The severe-event holdout measured ROC AUC 0.275 and average precision 0.071 against 8.6% prevalence; the long-direction holdout had no positive cases, so discrimination metrics were undefined. This is a single-day exploratory result, not evidence of useful prospective forecasting.
+
+These are historical holdout measurements from one selected universe and period. They do not establish performance in a future regime or on unseen markets. Stress-regime evaluation, market-grouped generalization, confidence intervals, and prospective monitoring remain future work.

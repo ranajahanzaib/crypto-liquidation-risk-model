@@ -1,0 +1,99 @@
+openapi: 3.1.0
+info:
+  title: Liquidation Intelligence API
+  version: 0.1.0
+  description: Local historical market observations. Forecasting is explicitly unavailable until a validated production model is deployed.
+servers:
+  - url: http://127.0.0.1:8180
+paths:
+  /health:
+    get:
+      summary: Service status
+      responses:
+        "200":
+          description: API is available in historical-only mode
+  /api/v1/history:
+    get:
+      summary: Local historical market snapshot
+      responses:
+        "200":
+          description: Materialized source observations
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/History"
+        "503":
+          description: Snapshot not materialized
+  /api/v1/markets:
+    get:
+      summary: Filter market observations
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string }
+        - in: query
+          name: venue
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: Filtered historical market observations
+        "503":
+          description: Snapshot not materialized
+  /api/v1/forecasts:
+    get:
+      summary: Forecast status
+      responses:
+        "503":
+          description: No validated production inference artifact is configured
+  /api/v1/liquidations:
+    get:
+      summary: Search observed liquidation fills
+      parameters:
+        - in: query
+          name: market
+          schema: { type: string }
+        - in: query
+          name: venue
+          schema: { type: string }
+        - in: query
+          name: direction
+          schema: { type: string, enum: [long, short] }
+        - in: query
+          name: min_notional
+          schema: { type: number, minimum: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, maximum: 50000, default: 0 }
+      responses:
+        "200":
+          description: One page of observed fills with source-execution metadata
+        "400":
+          description: Invalid minimum notional
+        "503":
+          description: Liquidation event snapshot not materialized
+components:
+  schemas:
+    History:
+      type: object
+      required: [product, mode, as_of, coverage, markets, forecast_status]
+      properties:
+        product: { type: string, const: Liquidation Intelligence }
+        mode: { type: string, const: historical_observations }
+        as_of: { type: string, format: date-time }
+        forecast_status: { type: string, const: unavailable }
+        coverage:
+          type: object
+          additionalProperties: true
+        markets:
+          type: array
+          items:
+            type: object
+            required:
+              [market_id, coin, dex, last_observed_price, last_observed_minute]
+            additionalProperties: true
