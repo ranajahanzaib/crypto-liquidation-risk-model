@@ -72,5 +72,29 @@ yarn-error.log*
 
 # Python
 venv
+__pycache__/
+.venv/
+*.py[cod]
+.ruff_cache/
+*.egg-info/
+.pnpm-store/
+test-results/
+playwright-report/
+
+# Research data and local model outputs
+data/raw/
+data/normalized/
+data/features/
+data/labels/
+data/derived/
+data/manifests/
+artifacts/models/
+artifacts/predictions/
+artifacts/explanations/
+artifacts/evaluations/
+mlruns/
+
+# Rust
+target/
 
 PLAN.md
