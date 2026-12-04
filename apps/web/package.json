@@ -1,0 +1,9 @@
+{
+  "name": "@liquidation-intelligence/web",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3100 --webpack",
+    "build": "next build",
+    "start": "next start -p 3100"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "liquidation-intelligence",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Historical liquidation risk research terminal",
+  "scripts": {
+    "dev": "next dev apps/web -p 3100 --webpack",
+    "build": "next build apps/web",
+    "start": "next start apps/web -p 3100",
+    "typecheck": "tsc --noEmit -p apps/web/tsconfig.json",
+    "api": "cargo run -p api",
+    "ingest": "cargo run -p ingestion",
+    "test:e2e": "playwright test",
+    "capture:screenshots": "node scripts/capture-screenshots.mjs"
+  },
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "lucide-react": "^1.87.0",
+    "next": "^16.5.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^7.0.2"
+  }
+}

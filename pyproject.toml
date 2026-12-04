@@ -1,0 +1,18 @@
+[project]
+name = "liquidation-intelligence"
+version = "0.1.0"
+description = "Leakage-aware liquidation-risk research for Hyperliquid perpetual markets"
+requires-python = ">=3.11"
+dependencies = ["duckdb", "numpy", "polars", "pyarrow", "scikit-learn", "joblib"]
+
+[project.scripts]
+liquidation = "liquidation_intelligence.cli:main"
+
+[tool.uv]
+package = true
+
+[tool.ruff]
+line-length = 100
+
+[tool.setuptools.packages.find]
+include = ["liquidation_intelligence*"]
