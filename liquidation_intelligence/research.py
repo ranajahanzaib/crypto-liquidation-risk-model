@@ -9,11 +9,14 @@ import numpy as np
 import polars as pl
 from joblib import dump, load
 from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (average_precision_score, brier_score_loss, f1_score,
-                             log_loss, matthews_corrcoef, precision_score, recall_score,
-                             roc_auc_score)
+                             log_loss, matthews_corrcoef, mean_absolute_error,
+                             mean_pinball_loss, median_absolute_error,
+                             precision_score, recall_score, roc_auc_score,
+                             root_mean_squared_error)
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -167,7 +170,13 @@ def build_features(horizon=15, markets=("BTC", "ETH", "SOL", "HYPE")):
                   AND l.direction ILIKE '%long%')::INTEGER AS target_long_occurrence,
           EXISTS (SELECT 1 FROM l WHERE l.coin=f.coin AND l.dex=f.dex
                   AND l.ts > f.decision_at AND l.ts <= f.decision_at + INTERVAL '{horizon} MINUTES'
-                  AND l.direction ILIKE '%short%')::INTEGER AS target_short_occurrence
+                  AND l.direction ILIKE '%short%')::INTEGER AS target_short_occurrence,
+          ln(1 + (SELECT coalesce(sum(abs(l.price*l.size)),0) FROM l WHERE l.coin=f.coin AND l.dex=f.dex
+                  AND l.ts > f.decision_at AND l.ts <= f.decision_at + INTERVAL '{horizon} MINUTES')) AS target_log_notional,
+          (SELECT count(*)::INTEGER FROM l WHERE l.coin=f.coin AND l.dex=f.dex
+                  AND l.ts > f.decision_at AND l.ts <= f.decision_at + INTERVAL '{horizon} MINUTES') AS target_liq_fill_count,
+          (SELECT count(DISTINCT date_trunc('minute', l.ts))::INTEGER FROM l WHERE l.coin=f.coin AND l.dex=f.dex
+                  AND l.ts > f.decision_at AND l.ts <= f.decision_at + INTERVAL '{horizon} MINUTES') AS target_liq_active_minutes
         FROM features f
       ) SELECT * FROM labels
         WHERE decision_at + INTERVAL '{horizon} MINUTES' <= TIMESTAMP '{coverage_end.isoformat(sep=' ')}'
@@ -176,7 +185,7 @@ def build_features(horizon=15, markets=("BTC", "ETH", "SOL", "HYPE")):
     df = pl.from_arrow(arrow_result)
     out = DATA / "features"; out.mkdir(parents=True, exist_ok=True)
     path = out / f"risk_h{horizon}m.parquet"; df.write_parquet(path)
-    registry = {"version": "2", "decision_frequency": "1m", "decision_at": "candle start + 1 minute (completed bar)", "feature_availability": "Each orderbook value comes from the latest snapshot at or before decision_at; missing depth is null, not extrapolated.", "label_window": f"(decision_at, decision_at + {horizon} minutes]", "label_coverage_end_utc": coverage_end.isoformat()+"Z", "feature_markets": list(markets), "features": FEATURES, "targets": ["target_occurrence", "target_long_occurrence", "target_short_occurrence", "target_notional", "target_long_notional", "target_short_notional"], "limitations": ["Fill aggregation is not unique position or account event count.", "Only observed liquidation fills are labeled.", "No-trade minutes are missing candles, not synthetic zero-price observations.", "Book depth features use source-reported size units and are not converted to USD notional without verified contract multipliers.", "Perp trade-flow features await explicit fill ingestion and schema validation."]}
+    registry = {"version": "2", "decision_frequency": "1m", "decision_at": "candle start + 1 minute (completed bar)", "feature_availability": "Each orderbook value comes from the latest snapshot at or before decision_at; missing depth is null, not extrapolated.", "label_window": f"(decision_at, decision_at + {horizon} minutes]", "label_coverage_end_utc": coverage_end.isoformat()+"Z", "feature_markets": list(markets), "features": FEATURES, "targets": ["target_occurrence", "target_long_occurrence", "target_short_occurrence", "target_notional", "target_log_notional", "target_long_notional", "target_short_notional", "target_liq_fill_count", "target_liq_active_minutes"], "limitations": ["Fill aggregation is not unique position or account event count.", "Only observed liquidation fills are labeled.", "No-trade minutes are missing candles, not synthetic zero-price observations.", "Book depth features use source-reported size units and are not converted to USD notional without verified contract multipliers.", "Perp trade-flow features await explicit fill ingestion and schema validation."]}
     (out / "feature-registry.json").write_text(json.dumps(registry, indent=2))
     return {"features": len(df), "markets": df.select(["dex", "coin"]).unique().height, "positive_targets": int(df["target_occurrence"].sum()), "long_target_rows": int(df["target_long_occurrence"].sum()), "short_target_rows": int(df["target_short_occurrence"].sum()), "book_coverage_rows": int(df["book_age_seconds"].is_not_null().sum()), "horizon_minutes": horizon, "path": str(path.relative_to(DATA)), "columns": df.columns}
 
@@ -189,39 +198,25 @@ def _dataset(horizon=15):
     return df
 
 
-def train(target="occurrence", horizon=15):
-    if target not in {"occurrence", "long", "short", "severe"}:
-        raise ValueError("target must be one of occurrence, long, short, severe")
-    df = _dataset(horizon)
-    if df.height < 100: raise ValueError(f"Need at least 100 labeled rows; found {df.height}.")
+def _chronological_splits(df, horizon):
+    if df.height < 100:
+        raise ValueError(f"Need at least 100 labeled rows; found {df.height}.")
     split = int(df.height * .8)
-    if split < 50 or df.height - split < 20: raise ValueError("Not enough rows after chronological holdout split.")
-    X = df.select(FEATURES).to_numpy()
+    if split < 50 or df.height - split < 20:
+        raise ValueError("Not enough rows after chronological holdout split.")
     cutoff = df["decision_at"][split]
-    pre_holdout = [i for i,t in enumerate(df["decision_at"][:split]) if t < cutoff-dt.timedelta(minutes=horizon)]
-    if len(pre_holdout) < 50: raise ValueError("Not enough pre-holdout rows after label-horizon purge.")
-    calibration_boundary = df["decision_at"][pre_holdout[int(len(pre_holdout)*.8)]]
-    train_idx = [i for i in pre_holdout if df["decision_at"][i] < calibration_boundary-dt.timedelta(minutes=horizon)]
+    pre_holdout = [i for i, t in enumerate(df["decision_at"][:split]) if t < cutoff - dt.timedelta(minutes=horizon)]
+    if len(pre_holdout) < 50:
+        raise ValueError("Not enough pre-holdout rows after label-horizon purge.")
+    calibration_boundary = df["decision_at"][pre_holdout[int(len(pre_holdout) * .8)]]
+    train_idx = [i for i in pre_holdout if df["decision_at"][i] < calibration_boundary - dt.timedelta(minutes=horizon)]
     calibration_idx = [i for i in pre_holdout if df["decision_at"][i] >= calibration_boundary]
-    threshold = None
-    if target == "occurrence":
-        y = df["target_occurrence"].to_numpy().astype(int)
-    elif target == "long":
-        y = df["target_long_occurrence"].to_numpy().astype(int)
-    elif target == "short":
-        y = df["target_short_occurrence"].to_numpy().astype(int)
-    else:
-        all_notional = df["target_notional"].to_numpy()
-        positive_train_notional = all_notional[train_idx]
-        positive_train_notional = positive_train_notional[positive_train_notional > 0]
-        if len(positive_train_notional) < 10:
-            raise ValueError("Severe-event threshold needs at least 10 positive training-window notionals.")
-        threshold = float(np.quantile(positive_train_notional, .90))
-        y = ((all_notional >= threshold) & (all_notional > 0)).astype(int)
-    train_x, train_y = X[train_idx], y[train_idx]
-    calib_x, calib_y = X[calibration_idx], y[calibration_idx]
-    test_x, test_y = X[split:], y[split:]
-    if len(np.unique(train_y)) != 2 or len(np.unique(calib_y)) != 2: raise ValueError("Training or calibration period contains one target class; broaden the date range.")
+    return split, cutoff, train_idx, calibration_idx
+
+
+def _fit_calibrated_classifier(train_x, train_y, calib_x, calib_y):
+    if len(np.unique(train_y)) != 2 or len(np.unique(calib_y)) != 2:
+        raise ValueError("Training or calibration period contains one target class; broaden the date range.")
     base = make_pipeline(
         SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
         StandardScaler(),
@@ -229,11 +224,164 @@ def train(target="occurrence", horizon=15):
     )
     base.fit(train_x, train_y)
     from sklearn.frozen import FrozenEstimator
-    model = CalibratedClassifierCV(FrozenEstimator(base), method="sigmoid").fit(calib_x, calib_y)
-    pred = model.predict_proba(test_x)[:,1]
+    return CalibratedClassifierCV(FrozenEstimator(base), method="sigmoid").fit(calib_x, calib_y)
+
+
+def _fit_training_notional_threshold(all_notional, train_idx, quantile, label):
+    positive_train_notional = all_notional[train_idx]
+    positive_train_notional = positive_train_notional[positive_train_notional > 0]
+    if len(positive_train_notional) < 10:
+        raise ValueError(f"{label} threshold needs at least 10 positive training-window notionals.")
+    return float(np.quantile(positive_train_notional, quantile))
+
+
+def _train_severity(df, X, split, cutoff, train_idx, calibration_idx, horizon):
+    all_notional = df["target_notional"].to_numpy().astype(float)
+    all_occur = df["target_occurrence"].to_numpy().astype(int)
+    train_x, train_occur = X[train_idx], all_occur[train_idx]
+    calib_x, calib_occur = X[calibration_idx], all_occur[calibration_idx]
+    test_x, test_notional = X[split:], all_notional[split:]
+    test_occur = all_occur[split:]
+
+    occur_model = _fit_calibrated_classifier(train_x, train_occur, calib_x, calib_occur)
+    p_occur = occur_model.predict_proba(test_x)[:, 1]
+
+    pos_train_idx = [i for i in train_idx if all_notional[i] > 0]
+    if len(pos_train_idx) < 10:
+        raise ValueError("Severity regression needs at least 10 positive training-window notionals.")
+    pos_x = X[pos_train_idx]
+    pos_log_y = np.log1p(all_notional[pos_train_idx])
+
+    cond_mean_model = make_pipeline(
+        SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+        HistGradientBoostingRegressor(loss="squared_error", max_iter=100, random_state=42),
+    ).fit(pos_x, pos_log_y)
+
+    quantiles = (0.10, 0.50, 0.90, 0.95)
+    quantile_models = {}
+    for q in quantiles:
+        quantile_models[q] = make_pipeline(
+            SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+            HistGradientBoostingRegressor(loss="quantile", quantile=q, max_iter=100, random_state=42),
+        ).fit(pos_x, pos_log_y)
+
+    cond_pred_notional = np.expm1(np.clip(cond_mean_model.predict(test_x), 0.0, 25.0))
+    expected_notional = p_occur * cond_pred_notional
+    cond_quantile_preds = {
+        q: np.expm1(np.clip(m.predict(test_x), 0.0, 25.0))
+        for q, m in quantile_models.items()
+    }
+    hurdle_quantile_preds = {q: p_occur * vals for q, vals in cond_quantile_preds.items()}
+
+    artifacts = ROOT / "artifacts" / "models"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    artifact_name = f"baseline_severity_h{horizon}m.joblib"
+    dump(
+        {
+            "occurrence_model": occur_model,
+            "conditional_mean_model": cond_mean_model,
+            "conditional_quantile_models": quantile_models,
+            "features": FEATURES,
+            "horizon_minutes": horizon,
+            "target": "severity",
+            "split_cutoff": str(cutoff),
+            "training_rows": len(train_idx),
+            "positive_training_rows": len(pos_train_idx),
+            "calibration_rows": len(calibration_idx),
+            "holdout_rows": len(test_notional),
+        },
+        artifacts / artifact_name,
+    )
+
+    pos_mask = test_notional > 0
+    severe_threshold = _fit_training_notional_threshold(all_notional, train_idx, 0.90, "Severe-event")
+    severe_mask = test_notional >= severe_threshold
+    pinball_losses = {
+        f"q{int(q * 100)}": float(mean_pinball_loss(test_notional, hurdle_quantile_preds[q], alpha=q))
+        for q in quantiles
+    }
+    cond_pinball_losses = (
+        {
+            f"q{int(q * 100)}": float(mean_pinball_loss(test_notional[pos_mask], cond_quantile_preds[q][pos_mask], alpha=q))
+            for q in quantiles
+        }
+        if pos_mask.any()
+        else None
+    )
+    interval_coverage_80 = (
+        float(((test_notional[pos_mask] >= cond_quantile_preds[0.10][pos_mask]) & (test_notional[pos_mask] <= cond_quantile_preds[0.90][pos_mask])).mean())
+        if pos_mask.any()
+        else None
+    )
+
+    report = {
+        "model": "two_stage_hurdle_severity",
+        "target": "severity",
+        "horizon_minutes": horizon,
+        "split": f"chronological fit/calibration/holdout with a {horizon}-minute purge",
+        "cutoff": str(cutoff),
+        "train_rows": len(train_idx),
+        "positive_train_rows": len(pos_train_idx),
+        "calibration_rows": len(calibration_idx),
+        "holdout_rows": len(test_notional),
+        "positive_holdout_rows": int(test_occur.sum()),
+        "mae": float(mean_absolute_error(test_notional, expected_notional)),
+        "rmse": float(root_mean_squared_error(test_notional, expected_notional)),
+        "median_absolute_error": float(median_absolute_error(test_notional, expected_notional)),
+        "log_scale_mae": float(mean_absolute_error(np.log1p(test_notional), np.log1p(expected_notional))),
+        "log_scale_rmse": float(root_mean_squared_error(np.log1p(test_notional), np.log1p(expected_notional))),
+        "quantile_pinball_loss": pinball_losses,
+        "conditional_quantile_pinball_loss": cond_pinball_losses,
+        "prediction_interval_80_coverage_given_occurrence": interval_coverage_80,
+        "conditional_mae_given_occurrence": float(mean_absolute_error(test_notional[pos_mask], cond_pred_notional[pos_mask])) if pos_mask.any() else None,
+        "conditional_rmse_given_occurrence": float(root_mean_squared_error(test_notional[pos_mask], cond_pred_notional[pos_mask])) if pos_mask.any() else None,
+        "severe_notional_threshold_training_only": severe_threshold,
+        "severe_event_magnitude_mae": float(mean_absolute_error(test_notional[severe_mask], expected_notional[severe_mask])) if severe_mask.any() else None,
+        "artifact": f"artifacts/models/{artifact_name}",
+        "warning": "Metrics describe this historical holdout only; they are not evidence of prospective performance.",
+    }
+    path = ROOT / "artifacts" / "evaluations" / f"baseline_severity_h{horizon}m.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2))
+    return report
+
+
+def train(target="occurrence", horizon=15):
+    if target not in {"occurrence", "long", "short", "severe", "severity", "cluster"}:
+        raise ValueError("target must be one of occurrence, long, short, severe, severity, cluster")
+    df = _dataset(horizon)
+    split, cutoff, train_idx, calibration_idx = _chronological_splits(df, horizon)
+    X = df.select(FEATURES).to_numpy()
+    if target == "severity":
+        return _train_severity(df, X, split, cutoff, train_idx, calibration_idx, horizon)
+
+    threshold = None
+    min_active_minutes = None
+    if target == "occurrence":
+        y = df["target_occurrence"].to_numpy().astype(int)
+    elif target == "long":
+        y = df["target_long_occurrence"].to_numpy().astype(int)
+    elif target == "short":
+        y = df["target_short_occurrence"].to_numpy().astype(int)
+    elif target == "severe":
+        all_notional = df["target_notional"].to_numpy()
+        threshold = _fit_training_notional_threshold(all_notional, train_idx, 0.90, "Severe-event")
+        y = ((all_notional >= threshold) & (all_notional > 0)).astype(int)
+    else:
+        all_notional = df["target_notional"].to_numpy()
+        active_minutes = df["target_liq_active_minutes"].to_numpy() if "target_liq_active_minutes" in df.columns else df["target_occurrence"].to_numpy()
+        min_active_minutes = 2
+        threshold = _fit_training_notional_threshold(all_notional, train_idx, 0.75, "Cluster-event")
+        y = ((all_notional >= threshold) & (active_minutes >= min_active_minutes)).astype(int)
+
+    train_x, train_y = X[train_idx], y[train_idx]
+    calib_x, calib_y = X[calibration_idx], y[calibration_idx]
+    test_x, test_y = X[split:], y[split:]
+    model = _fit_calibrated_classifier(train_x, train_y, calib_x, calib_y)
+    pred = model.predict_proba(test_x)[:, 1]
     artifacts = ROOT / "artifacts" / "models"; artifacts.mkdir(parents=True, exist_ok=True)
     artifact_name = f"baseline_{target}_h{horizon}m.joblib"
-    dump({"model": model, "features": FEATURES, "horizon_minutes": horizon, "target": target, "severe_notional_threshold_training_only": threshold, "split_cutoff": str(cutoff), "training_rows": len(train_y), "calibration_rows": len(calib_y), "holdout_rows": len(test_y)}, artifacts / artifact_name)
+    dump({"model": model, "features": FEATURES, "horizon_minutes": horizon, "target": target, "severe_notional_threshold_training_only": threshold if target == "severe" else None, "cluster_notional_threshold_training_only": threshold if target == "cluster" else None, "cluster_min_active_minutes": min_active_minutes, "split_cutoff": str(cutoff), "training_rows": len(train_y), "calibration_rows": len(calib_y), "holdout_rows": len(test_y)}, artifacts / artifact_name)
     has_both_holdout_classes = len(np.unique(test_y)) == 2
     ap = float(average_precision_score(test_y, pred)) if has_both_holdout_classes else None
     brier = float(brier_score_loss(test_y, pred))
@@ -245,7 +393,7 @@ def train(target="occurrence", horizon=15):
         if mask.any(): ece += float(mask.mean() * abs(pred[mask].mean() - test_y[mask].mean()))
     alert_budget = max(1, int(np.ceil(len(test_y) * .05)))
     top_k = np.argsort(-pred)[:alert_budget]
-    report = {"model": "calibrated_logistic_regression", "target": target, "severe_notional_threshold_training_only": threshold, "horizon_minutes": horizon, "split": f"chronological fit/calibration/holdout with a {horizon}-minute purge", "cutoff": str(cutoff), "train_rows": len(train_y), "calibration_rows": len(calib_y), "holdout_rows": len(test_y), "positive_rate": float(test_y.mean()), "roc_auc": _metric(roc_auc_score, test_y, pred), "average_precision": ap, "average_precision_over_prevalence": ap / float(test_y.mean()) if has_both_holdout_classes and test_y.mean() else None, "precision_at_5_percent_alert_budget": float(test_y[top_k].mean()), "recall_at_5_percent_alert_budget": float(test_y[top_k].sum()/test_y.sum()) if test_y.sum() else None, "precision_at_0_5": float(precision_score(test_y, alert, zero_division=0)), "recall_at_0_5": float(recall_score(test_y, alert, zero_division=0)), "f1_at_0_5": float(f1_score(test_y, alert, zero_division=0)), "matthews_correlation_at_0_5": float(matthews_corrcoef(test_y, alert)), "expected_calibration_error_10_bins": ece, "brier_score": brier, "training_prevalence_brier": reference_brier, "brier_skill_vs_training_prevalence": 1-brier/reference_brier if reference_brier else None, "log_loss": float(log_loss(test_y,pred,labels=[0,1])), "artifact": f"artifacts/models/{artifact_name}", "undefined_metrics_note": None if has_both_holdout_classes else "ROC-AUC and average precision are undefined for a single-class holdout.", "warning": "Metrics describe this historical holdout only; they are not evidence of prospective performance."}
+    report = {"model": "calibrated_logistic_regression", "target": target, "severe_notional_threshold_training_only": threshold if target == "severe" else None, "cluster_notional_threshold_training_only": threshold if target == "cluster" else None, "cluster_min_active_minutes": min_active_minutes, "cluster_disclaimer": "Observed clustering reflects temporal concentration and historical intensity thresholds; it does not prove a causal liquidation cascade." if target == "cluster" else None, "horizon_minutes": horizon, "split": f"chronological fit/calibration/holdout with a {horizon}-minute purge", "cutoff": str(cutoff), "train_rows": len(train_y), "calibration_rows": len(calib_y), "holdout_rows": len(test_y), "positive_rate": float(test_y.mean()), "roc_auc": _metric(roc_auc_score, test_y, pred), "average_precision": ap, "average_precision_over_prevalence": ap / float(test_y.mean()) if has_both_holdout_classes and test_y.mean() else None, "precision_at_5_percent_alert_budget": float(test_y[top_k].mean()), "recall_at_5_percent_alert_budget": float(test_y[top_k].sum()/test_y.sum()) if test_y.sum() else None, "precision_at_0_5": float(precision_score(test_y, alert, zero_division=0)), "recall_at_0_5": float(recall_score(test_y, alert, zero_division=0)), "f1_at_0_5": float(f1_score(test_y, alert, zero_division=0)), "matthews_correlation_at_0_5": float(matthews_corrcoef(test_y, alert)), "expected_calibration_error_10_bins": ece, "brier_score": brier, "training_prevalence_brier": reference_brier, "brier_skill_vs_training_prevalence": 1-brier/reference_brier if reference_brier else None, "log_loss": float(log_loss(test_y,pred,labels=[0,1])), "artifact": f"artifacts/models/{artifact_name}", "undefined_metrics_note": None if has_both_holdout_classes else "ROC-AUC and average precision are undefined for a single-class holdout.", "warning": "Metrics describe this historical holdout only; they are not evidence of prospective performance."}
     path = ROOT / "artifacts" / "evaluations" / f"baseline_{target}_h{horizon}m.json"; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(json.dumps(report, indent=2))
     return report
 

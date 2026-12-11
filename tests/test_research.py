@@ -148,5 +148,70 @@ class TemporalLabelTests(unittest.TestCase):
         finally:
             research.ROOT = old_root
 
+    def test_build_features_computes_log_notional_fill_count_and_active_minutes(self):
+        research.build_features(horizon=15, markets=("BTC",))
+        frame = pl.read_parquet(research.DATA / "features" / "risk_h15m.parquet")
+        at_zero = frame.filter(pl.col("minute") == self.start).row(0, named=True)
+        self.assertEqual(at_zero["target_liq_fill_count"], 2)
+        self.assertEqual(at_zero["target_liq_active_minutes"], 1)
+        self.assertAlmostEqual(at_zero["target_log_notional"], __import__("math").log1p(500.0), places=6)
+
+    def test_severity_hurdle_training_writes_model_and_regression_metrics(self):
+        old_root = research.ROOT
+        research.ROOT = Path(self.tmp.name) / "repo"
+        try:
+            times = [self.start + dt.timedelta(minutes=i) for i in range(1000)]
+            candles = pl.DataFrame({"minute":times,"coin":["BTC"]*1000,"dex":["hyperliquid"]*1000,"asset_class":["perp"]*1000,"open":[100+i*.01 for i in range(1000)],"high":[101+i*.01 for i in range(1000)],"low":[99+i*.01 for i in range(1000)],"close":[100+i*.01 for i in range(1000)],"volume":[10+i%20 for i in range(1000)]})
+            event_times = [self.start + dt.timedelta(minutes=i, seconds=20) for i in range(20, 980, 20)]
+            liqs = pl.DataFrame({"timestamp":event_times,"coin":["BTC"]*len(event_times),"dex":["hyperliquid"]*len(event_times),"asset_class":["perp"]*len(event_times),"quote_symbol":["USDC"]*len(event_times),"price":[100.0]*len(event_times),"size":[1.0 + (i % 5) for i in range(len(event_times))],"direction":["Close Long" if i%2 else "Close Short" for i in range(len(event_times))],"address":[f"0x{i}" for i in range(len(event_times))],"is_liquidation":[True]*len(event_times)})
+            candles.write_parquet(research.DATA / "raw" / "candles_1m" / "candles_1m_2026-01-01.parquet")
+            liqs.write_parquet(research.DATA / "raw" / "liquidations" / "fixture.parquet")
+            research.build_features(horizon=15, markets=("BTC",))
+            report = research.train("severity", 15)
+            self.assertEqual(report["model"], "two_stage_hurdle_severity")
+            self.assertIn("mae", report)
+            self.assertIn("rmse", report)
+            self.assertIn("median_absolute_error", report)
+            self.assertIn("log_scale_mae", report)
+            self.assertIn("quantile_pinball_loss", report)
+            self.assertIn("prediction_interval_80_coverage_given_occurrence", report)
+            self.assertTrue((research.ROOT / report["artifact"]).is_file())
+            self.assertEqual(research.evaluate("severity", 15)["target"], "severity")
+        finally:
+            research.ROOT = old_root
+
+    def test_cluster_target_uses_training_only_intensity_and_temporal_proximity(self):
+        old_root = research.ROOT
+        research.ROOT = Path(self.tmp.name) / "repo"
+        try:
+            times = [self.start + dt.timedelta(minutes=i) for i in range(1000)]
+            candles = pl.DataFrame({"minute":times,"coin":["BTC"]*1000,"dex":["hyperliquid"]*1000,"asset_class":["perp"]*1000,"open":[100+i*.01 for i in range(1000)],"high":[101+i*.01 for i in range(1000)],"low":[99+i*.01 for i in range(1000)],"close":[100+i*.01 for i in range(1000)],"volume":[10+i%20 for i in range(1000)]})
+            # Pair consecutive-minute liquidations every 30 minutes so active_minutes >= 2 occurs in train & calibration
+            event_times = []
+            for base_min in range(20, 960, 30):
+                event_times.append(self.start + dt.timedelta(minutes=base_min, seconds=20))
+                event_times.append(self.start + dt.timedelta(minutes=base_min + 1, seconds=20))
+            liqs = pl.DataFrame({"timestamp":event_times,"coin":["BTC"]*len(event_times),"dex":["hyperliquid"]*len(event_times),"asset_class":["perp"]*len(event_times),"quote_symbol":["USDC"]*len(event_times),"price":[100.0]*len(event_times),"size":[1.0 + (i % 4) for i in range(len(event_times))],"direction":["Close Long" if i%2 else "Close Short" for i in range(len(event_times))],"address":[f"0x{i}" for i in range(len(event_times))],"is_liquidation":[True]*len(event_times)})
+            candles.write_parquet(research.DATA / "raw" / "candles_1m" / "candles_1m_2026-01-01.parquet")
+            liqs.write_parquet(research.DATA / "raw" / "liquidations" / "fixture.parquet")
+            research.build_features(horizon=15, markets=("BTC",))
+            features_path = research.DATA / "features" / "risk_h15m.parquet"
+            frame = pl.read_parquet(features_path).sort("decision_at")
+            split = int(frame.height * .8)
+            # Inject extreme future notional into holdout; training-only cluster threshold must ignore it
+            frame = frame.with_columns(
+                pl.when(pl.int_range(pl.len()) >= split).then(1_000_000_000.0)
+                  .otherwise(pl.col("target_notional")).alias("target_notional")
+            )
+            frame.write_parquet(features_path)
+            report = research.train("cluster", 15)
+            self.assertEqual(report["target"], "cluster")
+            self.assertEqual(report["cluster_min_active_minutes"], 2)
+            self.assertLess(report["cluster_notional_threshold_training_only"], 10_000.0)
+            self.assertIsNotNone(report["cluster_disclaimer"])
+            self.assertTrue((research.ROOT / report["artifact"]).is_file())
+        finally:
+            research.ROOT = old_root
+
 
 if __name__ == "__main__": unittest.main()
